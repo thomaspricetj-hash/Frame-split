@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="D:\gpu split\FrameSplit\build\CMakeFiles\5fe367f8ef5ebe6ed1eafaf48e353824\generate.stamp.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{913884B9-9352-39FC-B5AB-5BC57FA32D00}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

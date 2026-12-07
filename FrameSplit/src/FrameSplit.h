@@ -55,6 +55,11 @@ struct FrameGenConfig {
     bool         enabled = false;
     uint32_t     sourceFps = 60;
     uint32_t     targetFps = 120;
+    double       compositeCostMs = 0.4;
+    double       syncCostMs = 0.3;
+    double       internalResolutionScale = 1.0; // fraction of final resolution at which frame work executes (<1 = low-internal-scale rendering)
+    bool         enableUpscale = true;           // upscale composed frames from internal to final resolution before Present
+    double       finalUpscaleCostMs = 0.0;      // fallback measured cost of the internal composite -> final resolution upscale
 };
 
 // One synthesized frame in the framegen schedule.
@@ -88,6 +93,7 @@ struct FrameGenComposite {
     uint32_t beginRegion = 0; // first source frame index in the master/delta assignment
     uint32_t endRegion = 0;   // last source frame index in the master/delta assignment
     uint64_t frameId = 0;      // frame identifier this composite belongs to
+    bool     finalUpscale = false; // true -> upscale the internal composite to final resolution before Present
 };
 
 // Region-level cache report for one composed frame: how much of the frame was reused from
@@ -110,6 +116,14 @@ struct FrameGenForecast {
 };
 
 // Resonance / historical reinforcement signal for a frame pattern.
+struct FrameResonancePattern {
+    double costMs = 0.0; // mean frame cost for the learned pattern
+    double trendMs = 0.0; // temporal trend for the learned pattern
+    float masterShare = 0.5f; // master share for the learned pattern
+    float deltaShare = 0.5f;  // delta share for the learned pattern
+    double confidenceBias = 0.0; // learned confidence adjustment for this pattern
+};
+
 struct FrameResonanceSignal {
     double patternCostMs = 0.0; // mean observed / predicted frame cost associated with the pattern
     double patternTrendMs = 0.0; // temporal trend associated with the pattern
@@ -117,12 +131,14 @@ struct FrameResonanceSignal {
     float deltaShare = 0.5f;  // delta share associated with the pattern
     double confidenceBefore = 0.0; // forecast confidence before resonance adjustment
     double confidenceAfter = 0.0; // forecast confidence after resonance adjustment
+    double patternBias = 0.0; // bias learned for the matching pattern
     bool reuseRecommended = false; // whether the adjusted confidence crossed the reuse threshold
 };
 
 // Historical resonance state learned from prior frame outcomes.
 struct FrameResonanceState {
-    double confidenceBias = 0.0; // learned confidence adjustment for similar patterns
+    std::vector<FrameResonancePattern> patterns;
+    double confidenceBias = 0.0; // fallback learned confidence adjustment
     double lastConfidenceBefore = 0.0;
     double lastConfidenceAfter = 0.0;
     double lastPatternCostMs = 0.0;
@@ -147,6 +163,7 @@ struct FrameGenAssignmentMetrics {
     double deltaErrorPct = 0.0;
     double compositeCostMs = 0.0;
     double syncCostMs = 0.0;
+    double finalUpscaleCostMs = 0.0; // measured cost of upscaling the internal composite to final resolution
     double totalPredictedMs = 0.0;
     double totalActualMs = 0.0;
     double utilizationMaster = 0.0;
@@ -232,7 +249,7 @@ public:
 
     // Measurement: record predicted vs actual execution metrics for one frame (master/delta,
     // composite + sync cost) and store the result in the rolling metrics history.
-    FrameGenAssignmentMetrics RecordAssignment(const FrameGenComposite& composite, double predictedMasterMs, double predictedDeltaMs, double actualMasterMs, double actualDeltaMs, double compositeCostMs, double syncCostMs) const;
+    FrameGenAssignmentMetrics RecordAssignment(const FrameGenComposite& composite, double predictedMasterMs, double predictedDeltaMs, double actualMasterMs, double actualDeltaMs, double compositeCostMs, double syncCostMs, double finalUpscaleCostMs) const;
 
     // Rolling history of recorded assignment metrics (oldest first).
     const std::deque<FrameGenAssignmentMetrics>& MetricsHistory() const;
@@ -245,10 +262,23 @@ public:
     double P95PredictionErrorPct() const;
     double AverageCompositeCostMs() const;
     double AverageSyncCostMs() const;
+    double AverageFinalUpscaleCostMs() const;
     double AverageNetBenefitMs() const;
+
+    // Current internal resolution scale used for frame work (<1 = low-internal-scale rendering).
+    double InternalResolutionScale() const;
+
+    // Whether composed frames are upscaled from internal to final resolution before Present.
+    bool EnableUpscale() const;
+
+    // Fallback measured cost of the internal composite -> final resolution upscale.
+    double FinalUpscaleCostMs() const;
 
     // Current learned resonance confidence bias.
     double ResonanceConfidenceBias() const;
+
+    // Find the closest learned resonance pattern for a frame signature.
+    int FindClosestPattern(double costMs, double trendMs, float masterShare, float deltaShare) const;
 
 private:
     FrameGenMode mode_;
@@ -257,6 +287,12 @@ private:
     uint32_t targetFps_;
     mutable std::deque<FrameGenAssignmentMetrics> metricsHistory_;
     mutable FrameResonanceState resonance_;
+
+    double compositeCostMs_ = 0.4;
+    double syncCostMs_ = 0.3;
+    double internalResolutionScale_ = 1.0;
+    bool   enableUpscale_ = true;
+    double finalUpscaleCostMs_ = 0.0;
 };
 
 // Predicted per-frame workload split between master and delta GPU.
@@ -274,6 +310,20 @@ std::vector<GpuInfo> EnumerateGpus(uint32_t maxGpus = 2);
 // Frame timing API (populated by the frame loop / D3D12 timestamp queries).
 bool BeginFrameTiming();
 bool EndFrameTiming(FrameTiming& out);
+
+// Real D3D12 GPU timestamp integration: bracket the cross-GPU sync wait between the delta
+// GPU signal and the master composite execution, then resolve the GPU timestamp pair to ms.
+bool BeginSyncTiming();
+bool EndSyncTiming(double& outSyncMs);
+
+// Real D3D12 GPU timestamp integration: bracket the master/delta composite blit execution,
+// then resolve the GPU timestamp pair to ms.
+bool BeginCompositeTiming();
+bool EndCompositeTiming(double& outCompositeMs);
+
+// Real D3D12 GPU timestamp integration: bracket the upscale execution (internal composite -> final resolution).
+bool BeginUpscaleTiming();
+bool EndUpscaleTiming(double& outUpscaleMs);
 
 // Framegen configuration.
 void ConfigureFrameGen(const FrameGenConfig& config);

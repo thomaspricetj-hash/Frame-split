@@ -20,6 +20,11 @@ void FrameGenEngine::Configure(const FrameGenConfig& cfg) {
     enabled_ = cfg.enabled;
     sourceFps_ = cfg.sourceFps;
     targetFps_ = cfg.targetFps;
+    compositeCostMs_ = cfg.compositeCostMs;
+    syncCostMs_ = cfg.syncCostMs;
+    internalResolutionScale_ = cfg.internalResolutionScale;
+    enableUpscale_ = cfg.enableUpscale;
+    finalUpscaleCostMs_ = cfg.finalUpscaleCostMs;
 }
 
 bool FrameGenEngine::Enabled() const {
@@ -119,7 +124,13 @@ FrameResonanceSignal FrameGenEngine::EvaluateResonance(const FrameGenForecast& f
     signal.masterShare = masterShare;
     signal.deltaShare = deltaShare;
     signal.confidenceBefore = forecast.confidence;
-    signal.confidenceAfter = forecast.confidence + resonance_.confidenceBias;
+
+    const int closestPattern = FindClosestPattern(forecast.forecastAverageMs, forecast.forecastTrendMs, masterShare, deltaShare);
+    const double patternBias = (closestPattern >= 0)
+        ? resonance_.patterns[static_cast<size_t>(closestPattern)].confidenceBias
+        : resonance_.confidenceBias;
+    signal.patternBias = patternBias;
+    signal.confidenceAfter = forecast.confidence + patternBias;
     if (signal.confidenceAfter < 0.0) {
         signal.confidenceAfter = 0.0;
     }
@@ -134,6 +145,27 @@ FrameGenForecast FrameGenEngine::ApplyResonance(const FrameGenForecast& forecast
     FrameGenForecast adjusted = forecast;
     adjusted.confidence = signal.confidenceAfter;
     return adjusted;
+}
+
+int FrameGenEngine::FindClosestPattern(double costMs, double trendMs, float masterShare, float deltaShare) const {
+    int bestIndex = -1;
+    double bestDistance = 1e9;
+
+    for (size_t i = 0; i < resonance_.patterns.size(); ++i) {
+        const FrameResonancePattern& pattern = resonance_.patterns[i];
+        const double costDistance = std::fabs(costMs - pattern.costMs);
+        const double trendDistance = std::fabs(trendMs - pattern.trendMs);
+        const double shareDistance = std::fabs(static_cast<double>(pattern.masterShare) - static_cast<double>(masterShare))
+            + std::fabs(static_cast<double>(pattern.deltaShare) - static_cast<double>(deltaShare));
+        const double distance = costDistance + (trendDistance * 2.0) + (shareDistance * 10.0);
+
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            bestIndex = static_cast<int>(i);
+        }
+    }
+
+    return bestIndex;
 }
 
 FrameGenCompositePlan FrameGenEngine::CompositeFrames(const FrameWindow& window, double windowStartMs, double windowEndMs, uint32_t sourceFps, uint32_t targetFps) const {
@@ -166,6 +198,7 @@ FrameGenCompositePlan FrameGenEngine::CompositeFrames(const FrameWindow& window,
             composite.reuseSource = true;
             composite.masterShare = 0.5f;
             composite.deltaShare = 0.5f;
+            composite.finalUpscale = enableUpscale_ && (internalResolutionScale_ < 1.0);
             plan.composites.push_back(composite);
             plan.compositeFrames = 1;
         }
@@ -203,6 +236,7 @@ FrameGenCompositePlan FrameGenEngine::CompositeFrames(const FrameWindow& window,
                 composite.startMs = anchorStartMs + (static_cast<double>(g) + 1.0) * targetIntervalMs;
                 composite.endMs = composite.startMs + targetIntervalMs;
                 composite.reuseSource = false;
+                composite.finalUpscale = enableUpscale_ && (internalResolutionScale_ < 1.0);
                 double progress = (composite.startMs - anchorStartMs) / sourceIntervalMs;
                 if (progress < 0.0) progress = 0.0;
                 if (progress > 1.0) progress = 1.0;
@@ -227,7 +261,7 @@ FrameGenComposite FrameGenEngine::BuildAssignment(const FrameGenComposite& compo
     return assignment;
 }
 
-FrameGenAssignmentMetrics FrameGenEngine::RecordAssignment(const FrameGenComposite& composite, double predictedMasterMs, double predictedDeltaMs, double actualMasterMs, double actualDeltaMs, double compositeCostMs, double syncCostMs) const {
+FrameGenAssignmentMetrics FrameGenEngine::RecordAssignment(const FrameGenComposite& composite, double predictedMasterMs, double predictedDeltaMs, double actualMasterMs, double actualDeltaMs, double compositeCostMs, double syncCostMs, double finalUpscaleCostMs) const {
     FrameGenAssignmentMetrics metrics;
     metrics.frameId = composite.frameId;
     metrics.beginRegion = composite.beginRegion;
@@ -240,14 +274,15 @@ FrameGenAssignmentMetrics FrameGenEngine::RecordAssignment(const FrameGenComposi
     metrics.actualDeltaMs = actualDeltaMs;
     metrics.compositeCostMs = compositeCostMs;
     metrics.syncCostMs = syncCostMs;
+    metrics.finalUpscaleCostMs = finalUpscaleCostMs;
 
     const double actualMasterForError = (actualMasterMs > 1e-6) ? actualMasterMs : 1e-6;
     const double actualDeltaForError = (actualDeltaMs > 1e-6) ? actualDeltaMs : 1e-6;
     metrics.masterErrorPct = (actualMasterForError > 0.0) ? (std::fabs(predictedMasterMs - actualMasterMs) / actualMasterForError) * 100.0 : 0.0;
     metrics.deltaErrorPct = (actualDeltaForError > 0.0) ? (std::fabs(predictedDeltaMs - actualDeltaMs) / actualDeltaForError) * 100.0 : 0.0;
 
-    metrics.totalPredictedMs = predictedMasterMs + predictedDeltaMs;
-    metrics.totalActualMs = actualMasterMs + actualDeltaMs + compositeCostMs + syncCostMs;
+    metrics.totalPredictedMs = predictedMasterMs + predictedDeltaMs + compositeCostMs + syncCostMs + finalUpscaleCostMs;
+    metrics.totalActualMs = actualMasterMs + actualDeltaMs + compositeCostMs + syncCostMs + finalUpscaleCostMs;
 
     metrics.utilizationMaster = (predictedMasterMs > 0.0) ? (actualMasterMs / predictedMasterMs) : 0.0;
     metrics.utilizationDelta = (predictedDeltaMs > 0.0) ? (actualDeltaMs / predictedDeltaMs) : 0.0;
@@ -256,7 +291,7 @@ FrameGenAssignmentMetrics FrameGenEngine::RecordAssignment(const FrameGenComposi
     return metrics;
 }
 
-FrameCacheReport FrameGenEngine::RunRegionCache(const FrameWindow& window, double windowStartMs, double windowEndMs, uint32_t sourceFps, uint32_t targetFps, const FrameGenComposite& composite, const FrameGenForecast* forecastOverride = nullptr) const {
+FrameCacheReport FrameGenEngine::RunRegionCache(const FrameWindow& window, double windowStartMs, double windowEndMs, uint32_t sourceFps, uint32_t targetFps, const FrameGenComposite& composite, const FrameGenForecast* forecastOverride) const {
     FrameCacheReport report;
 
     const uint32_t regionCount = (composite.endRegion > composite.beginRegion)
@@ -286,11 +321,17 @@ FrameCacheReport FrameGenEngine::RunRegionCache(const FrameWindow& window, doubl
     int reused = 0;
     int rendered = 0;
     for (uint32_t r = 0; r < regionCount; ++r) {
-        float regionConfidence = static_cast<float>(adjustedForecast.confidence);
-        if (regionConfidence > 1.0f) {
-            regionConfidence = 1.0f;
+        double regionConfidence = adjustedForecast.confidence;
+        if (adjustedForecast.forecastTrendMs > 0.0) {
+            const double rawTrendLimit = adjustedForecast.forecastTrendMs / (adjustedForecast.forecastAverageMs + 1e-6);
+            const double trendLimit = (rawTrendLimit < 0.5) ? rawTrendLimit : 0.5;
+            regionConfidence *= (1.0 - trendLimit);
         }
-        if (regionConfidence > 0.5f) {
+        float regionConfidenceF = static_cast<float>(regionConfidence);
+        if (regionConfidenceF > 1.0f) {
+            regionConfidenceF = 1.0f;
+        }
+        if (regionConfidenceF > 0.5f) {
             ++reused;
         } else {
             ++rendered;
@@ -315,11 +356,27 @@ void FrameGenEngine::RecordResonanceFeedback(const FrameResonanceSignal& signal,
     state.lastDeltaShare = signal.deltaShare;
     state.hasLearnedPattern = true;
 
+    const int closestPattern = FindClosestPattern(signal.patternCostMs, signal.patternTrendMs, signal.masterShare, signal.deltaShare);
+
+    int patternIndex = closestPattern;
+    if (patternIndex < 0) {
+        FrameResonancePattern newPattern;
+        newPattern.costMs = signal.patternCostMs;
+        newPattern.trendMs = signal.patternTrendMs;
+        newPattern.masterShare = signal.masterShare;
+        newPattern.deltaShare = signal.deltaShare;
+        resonance_.patterns.push_back(newPattern);
+        patternIndex = static_cast<int>(resonance_.patterns.size() - 1);
+    }
+
+    double& learnedBias = resonance_.patterns[static_cast<size_t>(patternIndex)].confidenceBias;
+
     const bool outcomeValidatedReuse = signal.reuseRecommended && (metrics.totalPredictedMs < metrics.totalActualMs);
 
     if (signal.reuseRecommended) {
         const double biasAdjustment = (outcomeValidatedReuse) ? 0.05 : -0.05;
-        state.confidenceBias = std::min(1.0, std::max(0.0, state.confidenceBias + biasAdjustment));
+        const double nextBias = learnedBias + biasAdjustment;
+        learnedBias = (nextBias > 1.0) ? 1.0 : ((nextBias < 0.0) ? 0.0 : nextBias);
     }
 }
 
@@ -404,6 +461,18 @@ double FrameGenEngine::AverageSyncCostMs() const {
     return sum / static_cast<double>(metricsHistory_.size());
 }
 
+double FrameGenEngine::AverageFinalUpscaleCostMs() const {
+    if (metricsHistory_.empty()) {
+        return 0.0;
+    }
+
+    double sum = 0.0;
+    for (const auto& metrics : metricsHistory_) {
+        sum += metrics.finalUpscaleCostMs;
+    }
+    return sum / static_cast<double>(metricsHistory_.size());
+}
+
 double FrameGenEngine::AverageNetBenefitMs() const {
     if (metricsHistory_.empty()) {
         return 0.0;
@@ -414,6 +483,18 @@ double FrameGenEngine::AverageNetBenefitMs() const {
         sum += (metrics.totalPredictedMs - metrics.totalActualMs);
     }
     return sum / static_cast<double>(metricsHistory_.size());
+}
+
+double FrameGenEngine::InternalResolutionScale() const {
+    return internalResolutionScale_;
+}
+
+bool FrameGenEngine::EnableUpscale() const {
+    return enableUpscale_;
+}
+
+double FrameGenEngine::FinalUpscaleCostMs() const {
+    return finalUpscaleCostMs_;
 }
 
 double FrameGenEngine::ResonanceConfidenceBias() const {
@@ -619,8 +700,12 @@ void PredictFrameLoad(const FrameTiming& frame, LoadPrediction& out) {
     float masterShare = 0.5f;
     float deltaShare = 0.5f;
 
-    // Heavier frames bias more base/static work onto the master GPU.
-    if (interval > 16.0f) {
+    // Multi-tier load heuristic: progressively shift more base/static work to the
+    // master GPU as frame cost increases, while keeping delta work for dynamic content.
+    if (interval > 33.0f) {
+        masterShare = 0.75f;
+        deltaShare = 0.25f;
+    } else if (interval > 16.0f) {
         masterShare = 0.65f;
         deltaShare = 0.35f;
     }
@@ -693,12 +778,45 @@ struct FrameTimingState {
     uint64_t timestampFrequency_ = 0;
     uint32_t nextQueryIndex_ = 0;
     uint32_t lastBeginIndex_ = 0;
+    uint32_t compositeStartIndex_ = 0;
+    uint32_t compositeEndIndex_ = 0;
+    uint32_t syncStartIndex_ = 0;
+    uint32_t syncEndIndex_ = 0;
+    uint32_t upscaleStartIndex_ = 0;
+    uint32_t upscaleEndIndex_ = 0;
     bool initialized_ = false;
 };
 
 FrameTimingState& GetFrameTimingState() {
     static FrameTimingState state;
     return state;
+}
+
+// Resolves a GPU timestamp query pair ([startIndex, startIndex + 2)) from the D3D12 query
+// heap through the readback buffer and converts the raw GPU counters into microseconds/ms
+// using the GPU timestamp frequency.
+bool ResolveTimestampPair(FrameTimingState& st, uint32_t startIndex, uint64_t& outStartTimestamp, uint64_t& outEndTimestamp, double& outIntervalMs) {
+    st.cmdList->ResolveQueryData(st.queryHeap.Get(), static_cast<D3D12_QUERY_TYPE>(D3D12_QUERY_TYPE_TIMESTAMP), startIndex, 2u, st.readbackBuffer.Get(), static_cast<ULONG64>(startIndex * sizeof(uint64_t)));
+
+    D3D12_RANGE range = {};
+    void* pData = nullptr;
+    HRESULT mapHr = st.readbackBuffer->Map(static_cast<UINT>(0), &range, &pData);
+    if (FAILED(mapHr) || pData == nullptr) {
+        return false;
+    }
+
+    const uint8_t* src = static_cast<const uint8_t*>(pData);
+    const uint64_t startTimestamp = *reinterpret_cast<const uint64_t*>(src);
+    const uint64_t endTimestamp = *reinterpret_cast<const uint64_t*>(src + sizeof(uint64_t));
+    st.readbackBuffer->Unmap(static_cast<UINT>(0), nullptr);
+
+    outStartTimestamp = startTimestamp;
+    outEndTimestamp = endTimestamp;
+    outIntervalMs = 0.0;
+    if (st.timestampFrequency_ > 0) {
+        outIntervalMs = (static_cast<double>(endTimestamp - startTimestamp)) / static_cast<double>(st.timestampFrequency_) * 1000.0;
+    }
+    return true;
 }
 
 bool EnsureFrameTimingContext() {
@@ -737,7 +855,7 @@ bool EnsureFrameTimingContext() {
 
     D3D12_QUERY_HEAP_DESC heapDesc = {};
     heapDesc.Type = static_cast<D3D12_QUERY_HEAP_TYPE>(D3D12_QUERY_HEAP_TYPE_TIMESTAMP);
-    heapDesc.Count = 2u * static_cast<UINT>(FrameWindow::kMaxFrames);
+    heapDesc.Count = 6u * static_cast<UINT>(FrameWindow::kMaxFrames);
     heapDesc.NodeMask = static_cast<UINT>(0xFFFFFFFF);
 
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap;
@@ -812,27 +930,125 @@ bool EndFrameTiming(FrameTiming& out) {
 
     const uint32_t endIndex = st.nextQueryIndex_++;
     st.cmdList->EndQuery(st.queryHeap.Get(), static_cast<D3D12_QUERY_TYPE>(D3D12_QUERY_TYPE_TIMESTAMP), endIndex);
-    st.cmdList->ResolveQueryData(st.queryHeap.Get(), static_cast<D3D12_QUERY_TYPE>(D3D12_QUERY_TYPE_TIMESTAMP), st.lastBeginIndex_, 2u, st.readbackBuffer.Get(), static_cast<ULONG64>(st.lastBeginIndex_ * sizeof(uint64_t)));
 
-    D3D12_RANGE range = {};
-    void* pData = nullptr;
-    HRESULT mapHr = st.readbackBuffer->Map(static_cast<UINT>(0), &range, &pData);
-    if (FAILED(mapHr) || pData == nullptr) {
+    uint64_t startTimestamp = 0;
+    uint64_t endTimestamp = 0;
+    double intervalMs = 0.0;
+    if (!ResolveTimestampPair(st, st.lastBeginIndex_, startTimestamp, endTimestamp, intervalMs)) {
         return false;
     }
 
-    const uint8_t* src = static_cast<const uint8_t*>(pData);
-    const uint64_t startTimestamp = *reinterpret_cast<const uint64_t*>(src);
-    const uint64_t endTimestamp = *reinterpret_cast<const uint64_t*>(src + sizeof(uint64_t));
-    st.readbackBuffer->Unmap(static_cast<UINT>(0), nullptr);
-
     out.startTimestamp = startTimestamp;
     out.endTimestamp = endTimestamp;
-    if (st.timestampFrequency_ > 0) {
-        out.intervalMs = (static_cast<double>(endTimestamp - startTimestamp)) / static_cast<double>(st.timestampFrequency_) * 1000.0;
-    } else {
-        out.intervalMs = 0.0;
+    out.intervalMs = intervalMs;
+    return true;
+}
+
+bool BeginSyncTiming() {
+    FrameTimingState& st = GetFrameTimingState();
+    if (!EnsureFrameTimingContext()) {
+        return false;
     }
+    if (st.cmdList == nullptr) {
+        return false;
+    }
+
+    st.syncStartIndex_ = st.nextQueryIndex_++;
+    st.cmdList->BeginQuery(st.queryHeap.Get(), static_cast<D3D12_QUERY_TYPE>(D3D12_QUERY_TYPE_TIMESTAMP), st.syncStartIndex_);
+    return true;
+}
+
+bool EndSyncTiming(double& outSyncMs) {
+    FrameTimingState& st = GetFrameTimingState();
+    if (!EnsureFrameTimingContext()) {
+        return false;
+    }
+    if (st.cmdList == nullptr) {
+        return false;
+    }
+
+    const uint32_t syncEndIndex = st.nextQueryIndex_++;
+    st.cmdList->EndQuery(st.queryHeap.Get(), static_cast<D3D12_QUERY_TYPE>(D3D12_QUERY_TYPE_TIMESTAMP), syncEndIndex);
+
+    uint64_t startTimestamp = 0;
+    uint64_t endTimestamp = 0;
+    double intervalMs = 0.0;
+    if (!ResolveTimestampPair(st, st.syncStartIndex_, startTimestamp, endTimestamp, intervalMs)) {
+        return false;
+    }
+    outSyncMs = intervalMs;
+    return true;
+}
+
+bool BeginCompositeTiming() {
+    FrameTimingState& st = GetFrameTimingState();
+    if (!EnsureFrameTimingContext()) {
+        return false;
+    }
+    if (st.cmdList == nullptr) {
+        return false;
+    }
+
+    st.compositeStartIndex_ = st.nextQueryIndex_++;
+    st.cmdList->BeginQuery(st.queryHeap.Get(), static_cast<D3D12_QUERY_TYPE>(D3D12_QUERY_TYPE_TIMESTAMP), st.compositeStartIndex_);
+    return true;
+}
+
+bool EndCompositeTiming(double& outCompositeMs) {
+    FrameTimingState& st = GetFrameTimingState();
+    if (!EnsureFrameTimingContext()) {
+        return false;
+    }
+    if (st.cmdList == nullptr) {
+        return false;
+    }
+
+    const uint32_t compositeEndIndex = st.nextQueryIndex_++;
+    st.cmdList->EndQuery(st.queryHeap.Get(), static_cast<D3D12_QUERY_TYPE>(D3D12_QUERY_TYPE_TIMESTAMP), compositeEndIndex);
+
+    uint64_t startTimestamp = 0;
+    uint64_t endTimestamp = 0;
+    double intervalMs = 0.0;
+    if (!ResolveTimestampPair(st, st.compositeStartIndex_, startTimestamp, endTimestamp, intervalMs)) {
+        return false;
+    }
+    outCompositeMs = intervalMs;
+    return true;
+}
+
+bool BeginUpscaleTiming() {
+    FrameTimingState& st = GetFrameTimingState();
+    if (!EnsureFrameTimingContext()) {
+        return false;
+    }
+    if (st.cmdList == nullptr) {
+        return false;
+    }
+
+    st.upscaleStartIndex_ = st.nextQueryIndex_++;
+    st.cmdList->BeginQuery(st.queryHeap.Get(), static_cast<D3D12_QUERY_TYPE>(D3D12_QUERY_TYPE_TIMESTAMP), st.upscaleStartIndex_);
+    return true;
+}
+
+bool EndUpscaleTiming(double& outUpscaleMs) {
+    FrameTimingState& st = GetFrameTimingState();
+    if (!EnsureFrameTimingContext()) {
+        return false;
+    }
+    if (st.cmdList == nullptr) {
+        return false;
+    }
+
+    const uint32_t upscaleEndIndex = st.nextQueryIndex_++;
+    st.cmdList->EndQuery(st.queryHeap.Get(), static_cast<D3D12_QUERY_TYPE>(D3D12_QUERY_TYPE_TIMESTAMP), upscaleEndIndex);
+
+    uint64_t startTimestamp = 0;
+    uint64_t endTimestamp = 0;
+    double intervalMs = 0.0;
+    if (!ResolveTimestampPair(st, st.upscaleStartIndex_, startTimestamp, endTimestamp, intervalMs)) {
+        return false;
+    }
+    outUpscaleMs = intervalMs;
     return true;
 }
 
