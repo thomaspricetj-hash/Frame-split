@@ -58,8 +58,9 @@ int main() {
     int totalPresentedFrames = 0;
     int capturedSourceFrames = 0;
 
-    // Two source anchors are planned so the schedule can be observed end-to-end.
-    const int kSourceAnchors = 2;
+    // Sustained real-capture frame loop: frames are captured through the D3D12 timing
+    // path and fed through the full forecast -> resonance -> cache -> load -> measure -> present pipeline.
+    const int kSourceFrames = 240;
     uint64_t nextFrameId = 0;
 
     // Composite + sync + upscale overheads are no longer placeholder constants: they are measured
@@ -68,7 +69,7 @@ int main() {
     // EndUpscaleTiming). The configured defaults act only as fallbacks when the D3D12 timing
     // context cannot resolve a timestamp pair.
 
-    for (int anchor = 0; anchor < kSourceAnchors; ++anchor) {
+    for (int frame = 0; frame < kSourceFrames; ++frame) {
         framesplit::FrameTiming timing;
         const bool captured = framesplit::BeginFrameTiming() && framesplit::EndFrameTiming(timing);
         if (captured) {
@@ -76,8 +77,8 @@ int main() {
         }
         ++capturedSourceFrames;
 
-        const double windowStartMs = static_cast<double>(anchor) * sourceIntervalMs;
-        const double windowEndMs = static_cast<double>(anchor + 1) * sourceIntervalMs;
+        const double windowStartMs = static_cast<double>(frame) * sourceIntervalMs;
+        const double windowEndMs = static_cast<double>(frame + 1) * sourceIntervalMs;
 
         // Frame pipeline: capture -> history -> forecast -> plan -> generate -> composite ->
         // sync -> upscale -> assign -> execute -> measure -> present.
@@ -158,8 +159,8 @@ int main() {
         const int presentedFrames = engine.PresentFrames(window, windowStartMs, windowEndMs, sourceFps, targetFps);
         totalPresentedFrames += presentedFrames;
 
-        std::printf("anchor=%d captured=%d sourceFrames=%d generatedFrames=%d compositeFrames=%d presentedFrames=%d reuseSource=%d\n",
-                    anchor,
+        std::printf("frame=%d captured=%d sourceFrames=%d generatedFrames=%d compositeFrames=%d presentedFrames=%d reuseSource=%d\n",
+                    frame,
                     captured ? 1 : 0,
                     plan.sourceFrames,
                     generatedFrames,

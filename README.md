@@ -87,7 +87,7 @@ Composite and sync costs are no longer placeholder constants. They are measured 
 
 ### Frame loop implementation in `main.cpp`
 
-The current executable demonstration runs two source anchors and wires the real D3D12 GPU timer integration into every composite frame:
+The current executable demonstration runs a sustained real-capture frame loop (240 frames) and wires the real D3D12 GPU timer integration into every composite frame:
 
 1. `BeginSyncTiming()` ... `EndSyncTiming(syncMs)` measures the cross-GPU sync wait.
 2. `BeginCompositeTiming()` ... `EndCompositeTiming(compositeMs)` measures the master/delta composite blit.
@@ -191,7 +191,7 @@ Not yet complete:
 3. Use validation results to judge whether the resonance layer should increase, decrease, or remain neutral confidence.
 4. Wire real D3D12 timing and execution measurements. — DONE: real D3D12 timestamp integration for frame, composite and sync costs is implemented (query heap + readback + GPU timestamp frequency) and exercised by the demo; the old placeholder constants are no longer used.
 5. Refine historical resonance feedback using validated patterns.
-6. Expand testing beyond the current two-anchor demo.
+6. Expand testing beyond the current sustained frame-loop demo (240 captured frames).
 
 ### Next step after timing validation
 
